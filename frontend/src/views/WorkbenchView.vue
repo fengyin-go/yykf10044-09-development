@@ -6,7 +6,7 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
+        <button v-if="meta.allowCreate !== false" class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
@@ -51,7 +51,7 @@
           <td>{{ row.status }}</td>
           <td class="row-actions">
             <button
-              v-for="action in meta.actions"
+              v-for="action in availableActions(row)"
               :key="action"
               class="link"
               type="button"
@@ -60,11 +60,23 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="meta.key === 'stakedispatch'"
+              class="link"
+              type="button"
+              :data-testid="`offline-${row.id}`"
+              @click="inspectOffline(row)"
+            >
+              回查旧单
+            </button>
+            <span v-if="!availableActions(row).length && meta.key !== 'stakedispatch'" class="muted-inline">
+              按当前状态无可办动作
+            </span>
           </td>
         </tr>
         <tr v-if="!rows.length">
           <td :colspan="meta.fields.length + 2" class="empty-state">
-            暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
+            暂无{{ meta.name }}数据{{ meta.allowCreate === false ? '，由现场流程生成' : `，可先登记${meta.entity}` }}
           </td>
         </tr>
       </tbody>
@@ -75,7 +87,7 @@
         <h3>登记{{ meta.entity }}</h3>
         <label v-for="field in meta.fields" :key="field" class="create-field">
           <span>{{ field }}</span>
-          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
+          <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="domainRequired.includes(field)" />
         </label>
         <div class="page-actions">
           <button class="btn" type="button" @click="showCreate = false">取消</button>
@@ -85,6 +97,43 @@
         </div>
       </form>
     </div>
+
+    <div v-if="pendingAction" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitAction">
+        <h3>{{ pendingAction.action }}</h3>
+        <p class="page-desc">{{ actionHint(pendingAction.action) }}</p>
+        <label v-for="field in pendingAction.inputs" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="actionValues[field]" :data-testid="`action-input-${field}`" />
+        </label>
+        <p v-if="pendingAction.action === '领取离线工作' && pendingAction.scope.length" class="page-desc">
+          放行范围：{{ pendingAction.scope.join('、') }}；不填本次先做桩位时默认全部列入本次。
+        </p>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="pendingAction = null">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit" :disabled="acting">
+            {{ acting ? '办理中…' : '确认办理' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="offlineView" class="modal-backdrop" data-testid="offline-modal">
+      <div class="modal">
+        <h3>离线旧单回查</h3>
+        <dl class="offline-detail">
+          <div v-for="item in offlineView" :key="item.label">
+            <dt>{{ item.label }}</dt>
+            <dd>{{ item.value || '—' }}</dd>
+          </div>
+        </dl>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="offlineView = null">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <p v-if="lastMessage" class="receipt-text" data-testid="receipt">{{ lastMessage }}</p>
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
@@ -104,31 +153,45 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
+import { domainFor } from '@/domain'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const lastMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
-const stats = computed(() => [
-  { label: meta.metrics[0], value: total.value },
-  { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-  {
-    label: meta.metrics[2],
-    value: rows.value.filter((row) => row.status === (meta.statuses.includes('已确认') ? '已确认' : meta.statuses[meta.statuses.length - 1])).length,
-  },
-])
+const domainRequired = domainFor(props.moduleKey).REQUIRED_FIELDS as string[]
+const pendingAction = ref<{ action: string; row: EntryRow; inputs: string[]; scope: string[] } | null>(null)
+const actionValues = ref<Record<string, string>>({})
+const acting = ref(false)
+const offlineView = ref<{ label: string; value: string }[] | null>(null)
+
+const stats = computed(() =>
+  meta.metrics.map((label, index) => {
+    const status = meta.metricStatuses?.[index] ?? meta.statuses[index]
+    const value = status === null
+      ? total.value
+      : rows.value.filter((row) => String(row.status) === status).length
+    return { label, value }
+  }),
+)
 const statusSummary = computed(() =>
   meta.statuses.map((status) => ({
     status,
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
+
+// 各页面按记录当前状态给出可办动作；没有配置状态矩阵的模块沿用动作全集。
+function availableActions(row: EntryRow): string[] {
+  return meta.actionsFor?.[String(row.status)] ?? meta.actions
+}
 
 function resetFilters() {
   filters.value = {}
@@ -165,15 +228,84 @@ async function submitCreate() {
   }
 }
 
+const ACTION_INPUTS: Record<string, string[]> = {
+  'root:更正根况': ['更正根况'],
+  'root:领取复看': ['领取人'],
+  'root:接手复看': ['领取人'],
+  'root:提交复看': ['复看结论'],
+  'rootrecheck:领取复看': ['领取人'],
+  'rootrecheck:提交复核': ['复看结论', '新根况'],
+  'rootrelease:领取离线工作': ['守桩人', '本次先做桩位'],
+  'stake:登记实拆': ['实际拆桩时刻'],
+  'stake:开具现场实拆票': ['桩体编号', '实际拆桩时刻'],
+  'stakedispatch:开具现场实拆票': ['桩体编号', '实际拆桩时刻'],
+}
+
+function actionHint(action: string): string {
+  if (action === '更正根况') return '根况更正后从原放行单发复看单，同时撤下旧单对未开工桩位的正式开工动作。'
+  if (action === '领取离线工作') return '守桩人领取后生成手机离线派活，旧单可回查；本次未选的放行桩位留待下次进入。'
+  if (action === '登记实拆') return '现场票未回传时按现场登记时刻记录；同一实拆票重复回传不会重复计入。'
+  if (action === '开具现场实拆票') return '断网现场先留票：只记实际拆桩时刻与桩号，等回传后才写入实拆历史。'
+  return '按当前放行状态办理，结果写入本机并联动支撑桩与放行单。'
+}
+
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
+  lastMessage.value = ''
+  const inputs = ACTION_INPUTS[`${meta.key}:${action}`] ?? []
+  if (inputs.length) {
+    pendingAction.value = {
+      action,
+      row,
+      inputs,
+      scope: String(row['可作业桩位'] ?? '').split(/[、,，;；\s]+/).filter(Boolean),
+    }
+    actionValues.value = Object.fromEntries(inputs.map((field) => [field, '']))
+    return
+  }
+  await performAction(action, row, {})
+}
+
+async function submitAction() {
+  if (!pendingAction.value) return
+  acting.value = true
+  await performAction(pendingAction.value.action, pendingAction.value.row, actionValues.value)
+  if (!errorMessage.value) pendingAction.value = null
+  acting.value = false
+}
+
+async function performAction(action: string, row: EntryRow, values: Record<string, string>) {
+  errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, values)
     if (!result.ok) throw new Error(result.message)
+    lastMessage.value = result.message
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
   }
+}
+
+// 守桩人手机上的离线旧单：即使放行单已撤下或已核销，也按派活时快照回查。
+function inspectOffline(row: EntryRow) {
+  const releaseNo = String(row['放行单号'] ?? '')
+  const release = listEntries('rootrelease').items.find(
+    (item) => String(item['放行单号'] ?? '') === releaseNo,
+  )
+  offlineView.value = [
+    { label: '派活单号', value: String(row['派活单号'] ?? '') },
+    { label: '离线文件', value: String(row['离线文件'] ?? '') },
+    { label: '守桩人', value: String(row['守桩人'] ?? '') },
+    { label: '领取时间', value: String(row['领取时间'] ?? '') },
+    { label: '本次可作业桩位', value: String(row['可作业桩位'] ?? '') },
+    { label: '留待下次桩位', value: String(row['留待下次桩位'] ?? '') },
+    { label: '派活回传状态', value: String(row['回传状态'] ?? '') },
+    { label: '原放行单号', value: releaseNo },
+    { label: '原放行单状态', value: String(release?.status ?? '本机无该单，按离线快照回查') },
+    { label: '原放行范围', value: String(release?.['放行范围'] ?? row['可作业桩位'] ?? '') },
+    { label: '原放行单可作业桩位', value: String(release?.['可作业桩位'] ?? '') },
+    { label: '原放行单备注', value: String(release?.['附注'] ?? '') },
+  ]
 }
 
 let requestNumber = 0

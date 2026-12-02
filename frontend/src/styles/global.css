@@ -253,3 +253,9 @@ h2 {
 }
 .status-legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
 .legend-item { background: #eef2f7; border-radius: 999px; padding: 2px 10px; }
+
+.muted-inline { color: var(--muted); font-size: 12px; }
+.receipt-text { background: #e8f1e4; border: 1px solid #b9cfae; border-radius: 6px; padding: 8px 12px; font-size: 13px; }
+.offline-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 18px; margin: 12px 0; }
+.offline-detail dt { font-size: 12px; color: var(--muted); }
+.offline-detail dd { margin: 2px 0 0; font-size: 13px; }

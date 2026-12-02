@@ -18,6 +18,10 @@ import * as mulch from './mulch'
 import * as root from './root'
 import * as canopy from './canopy'
 import * as seed from './seed'
+import * as rootrelease from './rootrelease'
+import * as rootrecheck from './rootrecheck'
+import * as stakedispatch from './stakedispatch'
+import * as stakeremoval from './stakeremoval'
 
 const DOMAINS = {
   plot,
@@ -40,6 +44,10 @@ const DOMAINS = {
   root,
   canopy,
   seed,
+  rootrelease,
+  rootrecheck,
+  stakedispatch,
+  stakeremoval,
 }
 
 export function domainFor(key: string) {

@@ -2,9 +2,10 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import { isWorkflowModule, runWorkflow } from './stake-workflow'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
-const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚', '撤下']
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -31,6 +32,9 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
 
 export function createEntry(key: string, values: Record<string, string>): ActionResult {
   const meta = moduleMeta(key)
+  if (meta.allowCreate === false) {
+    return { ok: false, message: `${meta.entity}由现场流程生成，不能直接登记` }
+  }
   const missing = domainFor(key).validate(values)
   if (missing.length) {
     return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
@@ -48,7 +52,12 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+export function runAction(
+  key: string,
+  id: number,
+  action: string,
+  values: Record<string, string> = {},
+): ActionResult {
   const meta = moduleMeta(key)
   const target = domainFor(key).actionTarget(action)
   if (!target) {
@@ -59,16 +68,28 @@ export function runAction(key: string, id: number, action: string): ActionResult
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
   }
+  const row = rows[index]
+  const allowed = meta.actionsFor?.[String(row.status)]
+  if (allowed && !allowed.includes(action)) {
+    return { ok: false, message: `${meta.entity}当前状态「${row.status}」不可办理「${action}」` }
+  }
   const hold = meta.hold
   if (hold && action === hold.action) {
-    const link = rows[index][hold.match_field]
-    if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
+    const link = row[hold.match_field]
+    if (!link || listRows(hold.source).some((item) => item[hold.match_field] === link && item.status === hold.source_status)) {
       return { ok: false, message: hold.message }
     }
   }
+
+  if (isWorkflowModule(key)) {
+    const result = runWorkflow(key, id, action, values)
+    if (result.ok) fillVacantFields(key, id, values)
+    return result
+  }
+
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
-    ...rows[index],
+    ...row,
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
@@ -77,6 +98,26 @@ export function runAction(key: string, id: number, action: string): ActionResult
   next[index] = updated
   saveRows(key, next)
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+}
+
+// 动作弹窗里填写的字段：只补记录原本为空的项，已有内容以流程结果为准。
+function fillVacantFields(key: string, id: number, values: Record<string, string>): void {
+  const patch = Object.fromEntries(
+    Object.entries(values)
+      .map(([field, value]) => [field, value.trim()] as const)
+      .filter(([field, value]) => value && MODULE_BY_KEY.get(key)?.fields.includes(field)),
+  )
+  if (Object.keys(patch).length === 0) return
+  const rows = listRows(key)
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) return
+  const merged: EntryRow = { ...rows[index] }
+  for (const [field, value] of Object.entries(patch)) {
+    if (!String(merged[field] ?? '').trim()) merged[field] = value
+  }
+  const next = [...rows]
+  next[index] = merged
+  saveRows(key, next)
 }
 
 export function resetModule(key: string): PageResult {
